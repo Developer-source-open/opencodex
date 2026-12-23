@@ -397,29 +397,36 @@ fn require_thread(state: &AppState, id: &str) -> ApiResult<Thread> {
         .ok_or_else(|| ApiError::not_found("Thread not found."))
 }
 
-fn begin_turn(state: &Arc<AppState>, thread_id: &str) -> ApiResult<()> {
+fn reserve_turn(state: &AppState, thread_id: &str) -> ApiResult<CancellationToken> {
     let cancel = CancellationToken::new();
-    {
-        let mut turns = state.runtime.turns.lock().unwrap();
-        if turns.contains_key(thread_id) {
-            return Err(ApiError::conflict(
-                "This thread is already running. Wait for it to finish or stop it first.",
-            ));
-        }
-        turns.insert(
-            thread_id.to_string(),
-            TurnHandle {
-                cancel: cancel.clone(),
-                approval: None,
-            },
-        );
+    let mut turns = state.runtime.turns.lock().unwrap();
+    if turns.contains_key(thread_id) {
+        return Err(ApiError::conflict(
+            "This thread is already running. Wait for it to finish or stop it first.",
+        ));
     }
+    turns.insert(
+        thread_id.to_string(),
+        TurnHandle {
+            cancel: cancel.clone(),
+            approval: None,
+        },
+    );
+    Ok(cancel)
+}
+
+fn launch_turn(state: &Arc<AppState>, thread_id: &str, cancel: CancellationToken) {
     state.emit_state(thread_id);
     let state_clone = state.clone();
     let id = thread_id.to_string();
     tokio::spawn(async move {
         agent::run_turn(state_clone, id, cancel).await;
     });
+}
+
+fn begin_turn(state: &Arc<AppState>, thread_id: &str) -> ApiResult<()> {
+    let cancel = reserve_turn(state, thread_id)?;
+    launch_turn(state, thread_id, cancel);
     Ok(())
 }
 
@@ -526,24 +533,38 @@ async fn patch_thread(
     AxumPath(id): AxumPath<String>,
     Json(payload): Json<PatchThreadPayload>,
 ) -> ApiResult<Json<ThreadView>> {
+    // Validate every field before changing anything, so a failed request leaves
+    // the thread untouched.
+    let new_title = match payload.title {
+        Some(title) => {
+            let title = title.trim();
+            if title.is_empty() {
+                return Err(ApiError::bad("The title cannot be empty."));
+            }
+            Some(title.chars().take(80).collect::<String>())
+        }
+        None => None,
+    };
+    let new_model = match payload.model {
+        Some(model) => {
+            let model = model.trim();
+            if model.is_empty() {
+                return Err(ApiError::bad("The model cannot be empty."));
+            }
+            Some(model.to_string())
+        }
+        None => None,
+    };
     let updated = {
         let mut store = state.store.write().unwrap();
         let Some(thread) = store.threads.get_mut(&id) else {
             return Err(ApiError::not_found("Thread not found."));
         };
-        if let Some(title) = payload.title {
-            let title = title.trim();
-            if title.is_empty() {
-                return Err(ApiError::bad("The title cannot be empty."));
-            }
-            thread.title = title.chars().take(80).collect();
+        if let Some(title) = new_title {
+            thread.title = title;
         }
-        if let Some(model) = payload.model {
-            let model = model.trim();
-            if model.is_empty() {
-                return Err(ApiError::bad("The model cannot be empty."));
-            }
-            thread.model = model.to_string();
+        if let Some(model) = new_model {
+            thread.model = model;
         }
         if let Some(permission_mode) = payload.permission_mode {
             thread.permission_mode = permission_mode;
@@ -588,16 +609,19 @@ async fn start_followup(
         return Err(ApiError::bad("Write a message first."));
     }
     {
-        let turns = state.runtime.turns.lock().unwrap();
-        if turns.contains_key(&id) {
-            return Err(ApiError::conflict(
-                "This thread is already running. Wait for it to finish or stop it first.",
-            ));
+        let store = state.store.read().unwrap();
+        if !store.threads.contains_key(&id) {
+            return Err(ApiError::not_found("Thread not found."));
         }
     }
+    // Reserve the turn before touching the thread. That closes the race where two
+    // follow-ups could both pass the check and leave a duplicate user message.
+    let cancel = reserve_turn(&state, &id)?;
     let updated = {
         let mut store = state.store.write().unwrap();
         let Some(thread) = store.threads.get_mut(&id) else {
+            drop(store);
+            state.runtime.turns.lock().unwrap().remove(&id);
             return Err(ApiError::not_found("Thread not found."));
         };
         if let Some(model) = payload.model {
@@ -618,7 +642,7 @@ async fn start_followup(
         store.save_thread(&thread);
         thread
     };
-    begin_turn(&state, &id)?;
+    launch_turn(&state, &id, cancel);
     Ok(Json(state.thread_view(&updated)))
 }
 
@@ -716,7 +740,8 @@ async fn update_settings(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UpdateSettingsPayload>,
 ) -> ApiResult<Json<Value>> {
-    let mut store = state.store.write().unwrap();
+    // Work on a copy and only replace the live settings once every field is valid.
+    let mut next = state.store.read().unwrap().settings.clone();
     if let Some(base_url) = payload.provider_base_url {
         let base_url = base_url.trim().trim_end_matches('/').to_string();
         let parsed = reqwest::Url::parse(&base_url)
@@ -724,28 +749,30 @@ async fn update_settings(
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(ApiError::bad("The provider base URL must start with http:// or https://."));
         }
-        store.settings.provider_base_url = base_url;
+        next.provider_base_url = base_url;
     }
     if let Some(api_key) = payload.provider_api_key {
-        store.settings.provider_api_key = api_key.trim().to_string();
+        next.provider_api_key = api_key.trim().to_string();
     }
     if let Some(model) = payload.model {
         let model = model.trim();
         if model.is_empty() {
             return Err(ApiError::bad("The model name cannot be empty."));
         }
-        store.settings.model = model.to_string();
+        next.model = model.to_string();
     }
     if let Some(permission_mode) = payload.permission_mode {
-        store.settings.permission_mode = permission_mode;
+        next.permission_mode = permission_mode;
     }
     if let Some(theme) = payload.theme {
         let theme = theme.trim().to_lowercase();
         if !matches!(theme.as_str(), "dark" | "light") {
             return Err(ApiError::bad("Theme must be dark or light."));
         }
-        store.settings.theme = theme;
+        next.theme = theme;
     }
+    let mut store = state.store.write().unwrap();
+    store.settings = next;
     store.save_settings();
     Ok(Json(settings_view(&store.settings)))
 }
@@ -821,16 +848,23 @@ struct DiffQuery {
     scope: Option<String>,
 }
 
+fn parse_scope(scope: &str) -> ApiResult<&str> {
+    match scope {
+        "unstaged" | "staged" => Ok(scope),
+        _ => Err(ApiError::bad("Unknown diff scope. Use unstaged or staged.")),
+    }
+}
+
 async fn project_diff(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<DiffQuery>,
 ) -> ApiResult<Json<git::DiffResult>> {
     let path = project_path(&state, &id)?;
-    let scope = query.scope.unwrap_or_else(|| "unstaged".into());
-    git::diff(&path, &scope)
+    let scope = parse_scope(query.scope.as_deref().unwrap_or("unstaged"))?;
+    git::diff(&path, scope)
         .map(Json)
-        .map_err(ApiError::internal)
+        .map_err(ApiError::bad)
 }
 
 async fn project_git_summary(

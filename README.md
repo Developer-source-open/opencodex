@@ -2,7 +2,7 @@
 
 An open-source, local coding-agent workspace, modeled on the look and workflow of the Codex desktop app and built from scratch in Rust.
 
-OpenCodex runs one small binary on your computer, serves a local web UI, and lets an AI agent read, edit, and run code inside the project folders you choose. Conversations, project settings, and diffs stay on your machine. Only model requests go to the provider you configure.
+OpenCodex runs one small binary on your computer, serves a local web UI, and lets an AI agent read, edit, and run code inside the project folders you choose. Conversations, project settings, and diffs stay on your machine. Only model requests leave your machine, and they go to the provider in Settings. A fresh install points at a free third-party gateway (see [Model provider](#model-provider)), so set your own provider before your first message if you do not want that.
 
 ![OpenCodex screenshot](docs/screenshot.png)
 
@@ -13,10 +13,10 @@ OpenCodex runs one small binary on your computer, serves a local web UI, and let
 - **Local coding agent** with streaming responses and a real tool loop: list files, search files, read, write, edit, and delete files, and run shell commands.
 - **Projects and threads** in a desktop-style sidebar: add folders, switch threads, search threads, group threads by project, and see active tasks at a glance.
 - **Approval controls**: commands and file deletes ask for approval by default. Approve or deny inline. File edits inside the project run without prompts. A "Full access" mode removes prompts for a thread.
-- **Git review built in**: an Unstaged / Staged diff viewer with line numbers, per-file stage, unstage, revert, and stage-all actions, plus a Commit dialog and one-click Git initialization for folders that are not repositories yet.
+- **Git review built in**: an Unstaged / Staged diff viewer with line numbers, per-file stage, unstage, revert, and stage-all actions, plus a Commit dialog and one-click Git initialization for folders that are not repositories yet. Git actions are limited to the selected project folder, even when that folder sits inside a larger repository.
 - **Integrated terminal pane** for running commands in the project folder without sending them to the model.
 - **Any OpenAI-compatible provider**: set the base URL, optional API key, and model in Settings. Model list and custom model names work from the composer.
-- **Local-only security defaults**: the server listens on `127.0.0.1`, rejects non-loopback `Host` and `Origin` headers, and confines file tools to the project folder (absolute paths, `..`, `.git`, and symlink escapes are rejected).
+- **Local-only security defaults**: the server listens on `127.0.0.1`, rejects non-loopback `Host` and `Origin` headers, and confines file tools to the project folder (absolute paths, `..`, `.git` in any letter case, and symlinks are rejected; listings and searches never follow symlinks).
 - **Dark and light themes**, responsive layout with a mobile drawer, keyboard-friendly composer (`Enter` sends, `Shift+Enter` adds a new line, `Cmd/Ctrl+K` focuses thread search).
 - **Single binary, no frontend build step**: the UI is plain HTML, CSS, and JavaScript embedded in the Rust binary.
 
@@ -48,7 +48,7 @@ Press Ctrl+C to stop.
 | `OPENCODEX_DATA_DIR` | Folder for settings, projects, and threads. Defaults to the platform data folder for `dev.OpenCodex.OpenCodex`. |
 | `-h`, `--help` / `-V`, `--version` | Show help or version. |
 
-`cargo test` runs the unit tests for the diff parser, file tools, path confinement, and title/changes helpers.
+`cargo test` runs the unit tests for the diff parser, file tools, path confinement (including symlink and `.git` cases), Git project-folder scoping, and title/changes helpers.
 
 ## Using OpenCodex
 
@@ -80,7 +80,7 @@ API keys are stored in `settings.json` inside your OpenCodex data folder with ow
 | `write_file` | Creates a file or replaces its full contents; creates parent folders as needed. | No |
 | `edit_file` | Replaces an exact text snippet in a file (unique match, or `replace_all`). | No |
 | `delete_file` | Deletes a file inside the workspace. | Yes |
-| `run_command` | Runs a shell command in the workspace root with a timeout (120 s default, 600 s max). | Yes |
+| `run_command` | Runs a shell command in the workspace root with a timeout (120 s default, 600 s max). On timeout or Stop, the command's whole process group is killed. | Yes |
 
 Permission modes:
 
@@ -90,7 +90,7 @@ Permission modes:
 ## Security and privacy
 
 - **Local binding**: the HTTP server binds to `127.0.0.1` only. Requests with a non-loopback `Host` header or a non-loopback `Origin` header are rejected, there is no CORS, and the UI is served with a restrictive Content-Security-Policy.
-- **Workspace confinement**: tool paths are resolved relative to the project folder. Absolute paths, `..` segments, `.git` changes, and symlink escapes are rejected. The OpenCodex data folder cannot be added as a project.
+- **Workspace confinement**: tool paths are resolved relative to the project folder. Absolute paths, `..` segments, `.git` changes (any case), and symlinks are rejected, including dangling links; directory listings and searches skip symlinks. Git review, stage, revert, and commit commands run inside the project folder and are limited to its files, so a project nested in a larger repository does not touch files outside it. The OpenCodex data folder cannot be added as a project.
 - **No telemetry**: OpenCodex contains no analytics and sends no data anywhere except the model provider you configure.
 - **No built-in sandbox**: shell commands run with your user account and permissions inside the project folder. The agent can run any command you approve, and a command can reach anything your user account can reach. Review commands before approving, and keep Full access for trusted projects only.
 - **Local single-user app**: there is no login or authentication. Do not expose the port to a network or the internet.
@@ -129,7 +129,7 @@ The Rust binary embeds the web assets with `include_str!` and serves them from t
 - Agent prompts are sent to your configured provider; local models work only if they are OpenAI-compatible and support tool calling.
 - Conversation history is stored as JSON without encryption or automatic pruning; compact or delete old threads if needed.
 - The built-in terminal is a command runner with captured output, not an interactive PTY.
-- Long-running commands should be started in the background; commands time out after 120 seconds by default.
+- Long-running commands time out after 120 seconds by default. On timeout or Stop, OpenCodex kills the command and every process it started in its process group; processes that detach into a new session are outside its reach.
 - Developed and tested on macOS. The code uses cross-platform Rust crates and the `git` CLI, but Windows and Linux are not tested yet.
 
 ## Contributing

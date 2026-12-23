@@ -584,6 +584,7 @@ dependencies = [
  "axum",
  "directories",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

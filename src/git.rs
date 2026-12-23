@@ -137,7 +137,7 @@ pub fn summary(project_path: &Path) -> GitSummary {
 }
 
 pub fn diff(project_path: &Path, scope: &str) -> Result<DiffResult, String> {
-    let Some(root) = repo_root(project_path) else {
+    if repo_root(project_path).is_none() {
         return Ok(DiffResult {
             scope: scope.to_string(),
             is_repo: false,
@@ -146,22 +146,28 @@ pub fn diff(project_path: &Path, scope: &str) -> Result<DiffResult, String> {
             deletions: 0,
         });
     };
+    // Run every Git command from inside the project folder and limit it with
+    // `-- .` / `--relative`, so a project nested in a larger repository only
+    // sees and touches its own files.
+    let project = fs::canonicalize(project_path)
+        .map_err(|error| format!("Project folder is not available: {error}"))?;
     let staged = match scope {
         "unstaged" => false,
         "staged" => true,
         other => return Err(format!("Unknown diff scope: {other}")),
     };
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--unified=3"];
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--relative", "--unified=3"];
     if staged {
         args.push("--cached");
     }
-    let (success, raw) = git(&root, &args)?;
+    args.extend(["--", "."]);
+    let (success, raw) = git(&project, &args)?;
     if !success {
         return Err(raw.trim().to_string());
     }
     let mut files = parse_unified_diff(&raw);
     if !staged {
-        let untracked = git_ok(&root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let untracked = git_ok(&project, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."])?;
         let mut paths: Vec<String> = untracked
             .split('\0')
             .filter(|path| !path.trim().is_empty())
@@ -169,7 +175,7 @@ pub fn diff(project_path: &Path, scope: &str) -> Result<DiffResult, String> {
             .collect();
         paths.sort();
         for path in paths {
-            if let Some(file) = synthetic_untracked_file(&root, &path) {
+            if let Some(file) = synthetic_untracked_file(&project, &path) {
                 files.push(file);
             }
         }
@@ -512,15 +518,20 @@ fn safe_join(root: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
+/// Returns the canonical project folder after confirming it is inside a Git repo.
 fn require_repo(project_path: &Path) -> Result<PathBuf, String> {
-    repo_root(project_path).ok_or_else(|| "This project is not a Git repository.".to_string())
+    if repo_root(project_path).is_none() {
+        return Err("This project is not a Git repository.".to_string());
+    }
+    fs::canonicalize(project_path)
+        .map_err(|error| format!("Project folder is not available: {error}"))
 }
 
 pub fn stage(project_path: &Path, files: Option<Vec<String>>) -> Result<String, String> {
-    let root = require_repo(project_path)?;
+    let project = require_repo(project_path)?;
     match files {
         None => {
-            let (success, text) = git(&root, &["add", "-A"])?;
+            let (success, text) = git(&project, &["add", "-A", "--", "."])?;
             if success {
                 Ok("Staged all changes.".into())
             } else {
@@ -538,7 +549,7 @@ pub fn stage(project_path: &Path, files: Option<Vec<String>>) -> Result<String, 
             for file in &files {
                 args.push(file);
             }
-            let (success, text) = git(&root, &args)?;
+            let (success, text) = git(&project, &args)?;
             if success {
                 Ok(format!("Staged {} file(s).", files.len()))
             } else {
@@ -549,14 +560,14 @@ pub fn stage(project_path: &Path, files: Option<Vec<String>>) -> Result<String, 
 }
 
 pub fn unstage(project_path: &Path, files: Option<Vec<String>>) -> Result<String, String> {
-    let root = require_repo(project_path)?;
-    let has_head = git(&root, &["rev-parse", "--verify", "HEAD"]).map(|(ok, _)| ok).unwrap_or(false);
+    let project = require_repo(project_path)?;
+    let has_head = git(&project, &["rev-parse", "--verify", "HEAD"]).map(|(ok, _)| ok).unwrap_or(false);
     match files {
         None => {
             let (success, text) = if has_head {
-                git(&root, &["restore", "--staged", "--", "."])?
+                git(&project, &["restore", "--staged", "--", "."])?
             } else {
-                git(&root, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", "."])?
+                git(&project, &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", "."])?
             };
             if success {
                 Ok("Unstaged all changes.".into())
@@ -579,7 +590,7 @@ pub fn unstage(project_path: &Path, files: Option<Vec<String>>) -> Result<String
             for file in &files {
                 args.push(file);
             }
-            let (success, text) = git(&root, &args)?;
+            let (success, text) = git(&project, &args)?;
             if success {
                 Ok(format!("Unstaged {} file(s).", files.len()))
             } else {
@@ -590,21 +601,21 @@ pub fn unstage(project_path: &Path, files: Option<Vec<String>>) -> Result<String
 }
 
 pub fn revert_file(project_path: &Path, file: &str) -> Result<String, String> {
-    let root = require_repo(project_path)?;
+    let project = require_repo(project_path)?;
     ensure_relative_spec(file)?;
-    let untracked = git_ok(&root, &["ls-files", "--others", "--exclude-standard", "-z"])?
+    let untracked = git_ok(&project, &["ls-files", "--others", "--exclude-standard", "-z", "--", "."])?
         .split('\0')
         .any(|path| path == file);
     if untracked {
-        let target = safe_join(&root, file).ok_or_else(|| "Invalid path.".to_string())?;
+        let target = safe_join(&project, file).ok_or_else(|| "Invalid path.".to_string())?;
         fs::remove_file(&target).map_err(|error| format!("Could not delete {file}: {error}"))?;
         return Ok(format!("Deleted untracked file {file}."));
     }
-    let (success, text) = git(&root, &["restore", "--worktree", "--", file])?;
+    let (success, text) = git(&project, &["restore", "--worktree", "--", file])?;
     if success {
         return Ok(format!("Reverted changes in {file}."));
     }
-    let (success, fallback) = git(&root, &["checkout", "--", file])?;
+    let (success, fallback) = git(&project, &["checkout", "--", file])?;
     if success {
         Ok(format!("Reverted changes in {file}."))
     } else {
@@ -613,26 +624,26 @@ pub fn revert_file(project_path: &Path, file: &str) -> Result<String, String> {
 }
 
 pub fn commit(project_path: &Path, message: &str, stage_all: bool) -> Result<CommitResult, String> {
-    let root = require_repo(project_path)?;
+    let project = require_repo(project_path)?;
     let message = message.trim();
     if message.is_empty() {
         return Err("Write a commit message first.".into());
     }
     if stage_all {
-        let (success, text) = git(&root, &["add", "-A"])?;
+        let (success, text) = git(&project, &["add", "-A", "--", "."])?;
         if !success {
             return Err(text.trim().to_string());
         }
     }
-    let (no_changes, _) = git(&root, &["diff", "--cached", "--quiet"])?;
+    let (no_changes, _) = git(&project, &["diff", "--cached", "--quiet", "--", "."])?;
     if no_changes {
         return Err("Nothing is staged. Stage changes or choose to stage all before committing.".into());
     }
-    let (success, text) = git(&root, &["commit", "-m", message])?;
+    let (success, text) = git(&project, &["commit", "-m", message, "--", "."])?;
     if !success {
         return Err(text.trim().to_string());
     }
-    let hash = git_ok(&root, &["rev-parse", "--short", "HEAD"])
+    let hash = git_ok(&project, &["rev-parse", "--short", "HEAD"])
         .map(|hash| hash.trim().to_string())
         .unwrap_or_default();
     Ok(CommitResult {
@@ -716,5 +727,46 @@ mod tests {
         let files = parse_unified_diff(binary);
         assert!(files[0].binary);
         assert_eq!(files[0].path, "img.png");
+    }
+
+    #[test]
+    fn scopes_changes_to_nested_project_folder() {
+        let base = std::env::temp_dir().join(format!("opencodex-git-scope-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let project = repo.join("pkg");
+        fs::create_dir_all(&project).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&repo, &["init", "-q"]);
+        run(&repo, &["config", "user.email", "test@example.com"]);
+        run(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("root.txt"), "root\n").unwrap();
+        fs::write(project.join("app.txt"), "one\n").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "init"]);
+
+        fs::write(repo.join("root.txt"), "root changed\n").unwrap();
+        fs::write(project.join("app.txt"), "two\n").unwrap();
+        let result = diff(&project, "unstaged").unwrap();
+        let paths: Vec<&str> = result.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["app.txt"]);
+
+        stage(&project, None).unwrap();
+        let staged = git_ok(&repo, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged.trim(), "pkg/app.txt");
+
+        commit(&project, "Update app", false).unwrap();
+        let committed = git_ok(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]).unwrap();
+        assert_eq!(committed.trim(), "pkg/app.txt");
+        let remaining = git_ok(&repo, &["diff", "--name-only"]).unwrap();
+        assert_eq!(remaining.trim(), "root.txt");
+        let _ = fs::remove_dir_all(&base);
     }
 }

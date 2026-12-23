@@ -236,6 +236,10 @@ pub async fn execute(
     }
 }
 
+fn is_git_name(part: &std::ffi::OsStr) -> bool {
+    part.to_string_lossy().eq_ignore_ascii_case(".git")
+}
+
 fn resolve_in_workspace(workspace: &Path, input: &str) -> Result<PathBuf, String> {
     let input = input.trim();
     if input.is_empty() {
@@ -252,15 +256,34 @@ fn resolve_in_workspace(workspace: &Path, input: &str) -> Result<PathBuf, String
         match component {
             Component::CurDir => continue,
             Component::Normal(part) => {
-                current.push(part);
-                if part == ".git" {
+                if is_git_name(part) {
                     return Err("Direct changes to .git are not allowed.".into());
                 }
-                if current.exists() {
-                    let canonical = fs::canonicalize(&current)
-                        .map_err(|error| format!("Could not resolve path: {error}"))?;
-                    if !canonical.starts_with(&workspace_canonical) {
-                        return Err("That path is outside the workspace.".into());
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        // Refuse symlinks outright, including dangling links that
+                        // `exists()` would miss and that could point outside.
+                        if meta.file_type().is_symlink() {
+                            return Err("Symlinks are not allowed inside the workspace.".into());
+                        }
+                        let canonical = fs::canonicalize(&current)
+                            .map_err(|error| format!("Could not resolve path: {error}"))?;
+                        if !canonical.starts_with(&workspace_canonical) {
+                            return Err("That path is outside the workspace.".into());
+                        }
+                        let relative_canonical = canonical
+                            .strip_prefix(&workspace_canonical)
+                            .unwrap_or(&canonical);
+                        if relative_canonical.components().any(|part| {
+                            matches!(part, Component::Normal(name) if is_git_name(name))
+                        }) {
+                            return Err("Direct changes to .git are not allowed.".into());
+                        }
+                    }
+                    Err(_) => {
+                        // The path does not exist yet. A missing component cannot be
+                        // a symlink, and write_file creates only plain folders and files.
                     }
                 }
             }
@@ -295,10 +318,9 @@ fn list_files(args: &Value, workspace: &Path) -> Result<String, String> {
         }
         fs::canonicalize(&path).map_err(|error| format!("Could not open folder: {error}"))?
     };
-    let workspace_root = fs::canonicalize(workspace).map_err(|error| format!("Workspace is not available: {error}"))?;
     let mut entries = Vec::new();
     let mut truncated = false;
-    walk_list(&root, &root, &workspace_root, 0, &mut entries, &mut truncated);
+    walk_list(&root, &root, 0, &mut entries, &mut truncated);
     entries.sort();
     if entries.is_empty() {
         return Ok("(empty folder)".into());
@@ -323,7 +345,6 @@ fn skip_entry(name: &str, is_dir: bool) -> bool {
 fn walk_list(
     dir: &Path,
     base: &Path,
-    _workspace: &Path,
     depth: usize,
     entries: &mut Vec<String>,
     truncated: &mut bool,
@@ -343,7 +364,13 @@ fn walk_list(
         let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let is_dir = child.is_dir();
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
         if skip_entry(name, is_dir) {
             continue;
         }
@@ -358,7 +385,7 @@ fn walk_list(
             .replace('\\', "/");
         if is_dir {
             entries.push(format!("{display}/"));
-            walk_list(&child, base, _workspace, depth + 1, entries, truncated);
+            walk_list(&child, base, depth + 1, entries, truncated);
         } else {
             entries.push(display);
         }
@@ -420,7 +447,13 @@ fn search_walk(dir: &Path, workspace: &Path, needle: &str, matches: &mut Vec<Str
         let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let is_dir = child.is_dir();
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
         if skip_entry(name, is_dir) {
             continue;
         }
@@ -631,6 +664,61 @@ fn delete_file(args: &Value, workspace: &Path) -> Result<ToolOutcome, String> {
     })
 }
 
+const MAX_CAPTURE_BYTES: usize = 128 * 1024;
+
+async fn read_capped<R>(mut reader: R, limit: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = (limit - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    if truncated {
+        kept.extend_from_slice(b"\n... [output truncated] ...\n");
+    }
+    kept
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (pgid == pid), so a negative pid
+        // reaches every process it started, including backgrounded grandchildren.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
+}
+
 async fn run_command(args: &Value, workspace: &Path, cancel: &CancellationToken) -> Result<ToolOutcome, String> {
     let command = args
         .get("command")
@@ -656,27 +744,67 @@ async fn run_command(args: &Value, workspace: &Path, cancel: &CancellationToken)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = process
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process
         .spawn()
         .map_err(|error| format!("Could not start command: {error}"))?;
+    let pid = child.id();
 
-    let wait = async {
-        tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(pipe) => read_capped(pipe, MAX_CAPTURE_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(pipe) => read_capped(pipe, MAX_CAPTURE_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+
+    enum Finish {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    tokio::pin!(deadline);
+    let finish = tokio::select! {
+        _ = cancel.cancelled() => Finish::Cancelled,
+        _ = &mut deadline => Finish::TimedOut,
+        status = child.wait() => Finish::Exited(status),
     };
-    tokio::pin!(wait);
-    let result = tokio::select! {
-        _ = cancel.cancelled() => return Err("The command was stopped.".into()),
-        result = &mut wait => result,
+    if !matches!(finish, Finish::Exited(_)) {
+        kill_process_group(pid);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    let collect = |mut task: tokio::task::JoinHandle<Vec<u8>>| async move {
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                task.abort();
+                Vec::new()
+            }
+        }
     };
-    match result {
-        Err(_) => Err(format!(
+    let stdout_bytes = collect(stdout_task).await;
+    let stderr_bytes = collect(stderr_task).await;
+
+    match finish {
+        Finish::Cancelled => Err("The command was stopped.".into()),
+        Finish::TimedOut => Err(format!(
             "Command timed out after {timeout_secs} seconds. Start long-running servers in the background or use a shorter command."
         )),
-        Ok(Err(error)) => Err(format!("Could not run command: {error}")),
-        Ok(Ok(output)) => {
-            let code = output.status.code().unwrap_or(-1);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        Finish::Exited(Err(error)) => Err(format!("Could not run command: {error}")),
+        Finish::Exited(Ok(status)) => {
+            let code = status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let mut body = String::new();
             if !stdout.trim().is_empty() {
                 body.push_str(&stdout);
@@ -781,13 +909,33 @@ mod tests {
         let _ = fs::remove_dir_all(workspace);
     }
 
+    #[test]
+    fn resolve_rejects_git_name_in_any_case() {
+        let workspace = temp_workspace("git-case");
+        assert!(resolve_in_workspace(&workspace, ".git/config").is_err());
+        assert!(resolve_in_workspace(&workspace, ".GIT/config").is_err());
+        assert!(resolve_in_workspace(&workspace, "sub/.Git/HEAD").is_err());
+        let _ = fs::remove_dir_all(workspace);
+    }
+
     #[cfg(unix)]
     #[test]
     fn resolve_rejects_symlink_escape() {
         let workspace = temp_workspace("symlink");
         let outside = temp_workspace("symlink-outside");
+        fs::write(outside.join("secret.txt"), "TOP SECRET OUTSIDE DATA\n").unwrap();
         std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
         assert!(resolve_in_workspace(&workspace, "link/secret.txt").is_err());
+        let dangling = workspace.join("dangle");
+        std::os::unix::fs::symlink(outside.join("pwned.txt"), &dangling).unwrap();
+        assert!(resolve_in_workspace(&workspace, "dangle").is_err());
+        let write_args = json!({"path":"dangle","content":"escaped"});
+        assert!(write_file(&write_args, &workspace).is_err());
+        assert!(!outside.join("pwned.txt").exists());
+        let listed = list_files(&json!({}), &workspace).unwrap();
+        assert!(!listed.contains("link"));
+        let searched = search_files(&json!({"query":"TOP SECRET"}), &workspace).unwrap();
+        assert!(searched.starts_with("No matches"), "unexpected search result: {searched}");
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(outside);
     }

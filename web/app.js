@@ -615,7 +615,6 @@
         return;
       }
       state.threadError = e.message;
-      switchComposerKey('new');
       renderAll();
     }
   }
@@ -755,6 +754,8 @@
     const ta = state.el.textarea;
     if (state.thread && state.thread.running) { await stopThread(); return; }
     if (state.sending || state.loadingThread) return;
+    // A thread that is still loading or failed to load cannot accept messages.
+    if (state.currentThreadId && !state.thread) return;
     const text = ta.value.trim();
     if (!text) return;
 
@@ -1216,15 +1217,17 @@
     if (!ta || !sendBtn) return;
     const running = !!(state.thread && state.thread.running);
     const loading = !!state.loadingThread;
-    ta.disabled = loading;
+    const failed = !!(state.currentThreadId && !state.thread && state.threadError);
+    ta.disabled = loading || failed;
     if (loading) ta.placeholder = 'Loading thread…';
+    else if (failed) ta.placeholder = 'Thread could not be loaded';
     else if (state.thread) ta.placeholder = 'Ask for follow-up changes';
     else if (activeProject()) ta.placeholder = 'Describe a task for ' + activeProject().name + '…';
     else ta.placeholder = 'Add a project to start…';
 
     if (state.el.modelLabel) state.el.modelLabel.textContent = currentModel();
     if (state.el.modelBtn) {
-      state.el.modelBtn.disabled = loading;
+      state.el.modelBtn.disabled = loading || failed;
       state.el.modelBtn.title = 'Choose model (' + currentModel() + ')';
     }
     if (running) {
@@ -1236,7 +1239,7 @@
       sendBtn.replaceChildren(icon('arrow-up'));
       sendBtn.title = 'Send';
       sendBtn.setAttribute('aria-label', 'Send');
-      sendBtn.disabled = loading || state.sending || !ta.value.trim();
+      sendBtn.disabled = loading || failed || state.sending || !ta.value.trim();
     }
   }
 
