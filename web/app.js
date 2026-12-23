@@ -2222,7 +2222,12 @@
     const kind = state.sidePane;
     if (!kind) return;
     const project = activeProject();
-    if (!project) { state.sidePane = null; renderTopbar(); return; }
+    if (!project) {
+      // While a thread is loading there is no active project yet. Keep the pane
+      // choice so it reopens as soon as the thread arrives.
+      if (!(state.currentThreadId && !state.thread)) { state.sidePane = null; renderTopbar(); }
+      return;
+    }
     const pane = h('aside', { class: 'side-pane' });
     if (kind === 'review') buildReviewPane(pane, project);
     else buildTerminalPane(pane, project);
